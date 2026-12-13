@@ -29,6 +29,14 @@
 #
 # 【创建/修改记录】
 #   2026-12-13 首次创建：修复线上数据中断问题（线上落后 16 期）。
+#   2026-12-13 升级 V1.1：接入 github_api_sync_V1.js 的 GitHub API 兜底。
+#     背景：实测 github.com 被 DNS 污染/SNI 阻断（5 个官方 IP 全部失败），
+#     git pull / git push 经常失败；但 api.github.com 一直可用。因此把 API 作为
+#     git 之后的第二通道：
+#       - git pull 失败 -> 用 API 拉取远程 data.js，合并缺失期号进本地
+#       - git push 失败 -> 用 API 直接提交 data.js / dlt_all.txt，触发 Vercel 部署
+#     另外补充：变基遇到 data.js/dlt_all.txt 冲突时自动保留本地数据并继续，
+#     避免“API 已推送相同数据、本地提交却在 rebase 时卡住”的问题。
 # ============================================================================
 
 # 注意：Windows PowerShell 5 会把原生命令(git/node)写到 stderr 的内容当作错误记录，
@@ -60,6 +68,42 @@ function Write-Log {
 
 Write-Log "========== 开始自动更新 =========="
 
+# ---------- 第 0 步：获取 GitHub Token（API 兜底通道的凭证） ----------
+# 【背景】github.com 被阻断时 git 无法拉取/推送，但 api.github.com 可用，
+# 兜底脚本 github_api_sync_V1.js 需要一个 Personal Access Token。
+# 【做法】仓库之前用 Git Credential Manager 推送过，token 已存在 Windows 凭据管理器，
+# 这里用 git credential fill 读取（非交互，不会弹窗）。
+# 【踩坑 1】token 只能放进环境变量给子进程，绝不能写进日志或命令行参数。
+# 【踩坑 2（2026-12-13 实测）】最初用 PowerShell 管道
+#   （@('protocol=https','host=github.com','') | git credential fill）在交互终端里能取到
+#   token，但用计划任务/子进程方式运行时，管道内容送不进 git 的 stdin，git 直接报
+#   "fatal: refusing to work with credential missing protocol field"（退出码 128）。
+#   改用 Start-Process + 输入/输出文件重定向（不依赖管道），子进程里也稳定可用。
+# 【踩坑 3】凭据输出行末可能带 \r，必须 Trim()，否则 HTTP 认证头带回车会 401。
+$env:GH_TOKEN = ''
+$credIn  = Join-Path $env:TEMP 'dlt_gh_cred_in.txt'
+$credOut = Join-Path $env:TEMP 'dlt_gh_cred_out.txt'
+$credErr = Join-Path $env:TEMP 'dlt_gh_cred_err.txt'
+try {
+    [System.IO.File]::WriteAllText($credIn, "protocol=https`nhost=github.com`n`n", (New-Object System.Text.ASCIIEncoding))
+    $credProc = Start-Process -FilePath 'git' -ArgumentList 'credential', 'fill' `
+        -RedirectStandardInput $credIn -RedirectStandardOutput $credOut -RedirectStandardError $credErr `
+        -NoNewWindow -Wait -PassThru
+    $credLines = Get-Content -Path $credOut -ErrorAction SilentlyContinue
+    $pwdLine = ($credLines | Where-Object { $_ -match '^password=' } | Select-Object -First 1)
+    if ($pwdLine) {
+        $env:GH_TOKEN = ($pwdLine -replace '^password=', '').Trim()
+        Write-Log ("已获取 GitHub token（长度 " + $env:GH_TOKEN.Length + "，内容不记录日志），API 兜底可用")
+    } else {
+        Write-Log ("警告: 未能获取 GitHub token（git 退出码 " + $credProc.ExitCode + "），API 兜底不可用（只能依赖 git）")
+    }
+} catch {
+    Write-Log ("读取 GitHub 凭据异常: " + $_.Exception.Message)
+} finally {
+    # 及时删除临时文件：token 不允许留在磁盘上
+    Remove-Item $credIn, $credOut, $credErr -Force -ErrorAction SilentlyContinue
+}
+
 try {
     # ---------- 第 1 步：同步远程仓库 ----------
     # 说明：本机访问 GitHub 偶发 "Connection was reset"（2026-12-13 试跑时出现过），
@@ -76,6 +120,40 @@ try {
         $pullOutput = $pullOutput.Trim()
         Write-Log ("git pull 第 $i 次输出: " + $pullOutput)
         if ($LASTEXITCODE -eq 0) { $pullOk = $true; break }
+
+        # 【V1.1 新增】变基冲突自动处理（只处理数据文件）：
+        # 场景：之前 git push 失败时改用 API 推送了数据，本地仍留有内容相同的提交；
+        # 网络恢复后 git pull --rebase 重放这些提交时可能产生冲突。
+        # data.js / dlt_all.txt 是脚本生成物，保留本地（更完整）一侧再继续即可，
+        # 避免整个自动更新被一次冲突永久卡死。
+        $rebaseMergeDir = Join-Path $repoDir '.git\rebase-merge'
+        if (Test-Path $rebaseMergeDir) {
+            $unmerged = ((git diff --name-only --diff-filter=U) | Out-String).Trim()
+            Write-Log ("检测到变基冲突，冲突文件: " + $unmerged)
+            $conflictList = @($unmerged -split "`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            $onlyData = $true
+            foreach ($cf in $conflictList) {
+                $cfName = ($cf -replace '/', '\').Trim()
+                if ($cfName -and ($cfName -ne 'data.js') -and ($cfName -ne 'dlt_all.txt')) { $onlyData = $false }
+            }
+            if ($onlyData -and $conflictList.Count -gt 0) {
+                # 变基过程中：theirs = 正在被重放的本地提交，ours = 远程上游
+                foreach ($cf in $conflictList) {
+                    $cfClean = $cf.Trim()
+                    git checkout --theirs -- $cfClean 2>&1 | Out-Null
+                    git add $cfClean
+                }
+                # 用 true 代替编辑器，避免 rebase --continue 卡在编辑提交信息
+                $env:GIT_EDITOR = 'true'
+                $continueOut = git rebase --continue 2>&1 | Out-String
+                Write-Log ("git rebase --continue: " + $continueOut.Trim())
+                if ($LASTEXITCODE -eq 0) { $pullOk = $true; break }
+            }
+            # 冲突涉及代码文件或仍无法继续：中止本次变基，保留本地提交，后面重试
+            git rebase --abort 2>&1 | Out-Null
+            Write-Log "已中止本次变基（git rebase --abort），保留本地提交，下次再试"
+        }
+
         if ($i -lt 5) { Start-Sleep -Seconds 20 }
     }
     # 注意：拉取失败不再直接退出。本机访问 github.com 经常被间歇性阻断
@@ -83,7 +161,20 @@ try {
     # 本机可正常访问。因此拉取失败时仍然继续抓取数据并保存在本地，
     # 下次网络恢复时再由 --rebase 合并推送，避免因网络问题丢失当天数据。
     if (-not $pullOk) {
-        Write-Log "警告: git pull 多次失败（大概率是 github.com 被阻断），继续执行数据抓取"
+        Write-Log "警告: git pull 多次失败（大概率是 github.com 被阻断），尝试 GitHub API 拉取兜底"
+        # 【V1.1 新增】API 拉取兜底：只把远程 data.js 里本地缺失的期号合并进来，
+        # 不产生本地提交；之后若抓到新数据，git commit 会把这些变化一起带上。
+        if ($env:GH_TOKEN) {
+            $apiPullOutput = node github_api_sync_V1.js pull 2>&1 | Out-String
+            Write-Log ("API 拉取输出: " + $apiPullOutput.Trim())
+            if ($LASTEXITCODE -eq 0) {
+                Write-Log "API 拉取完成，继续执行数据抓取"
+            } else {
+                Write-Log "警告: API 拉取失败（退出码 $LASTEXITCODE），继续使用本地数据抓取"
+            }
+        } else {
+            Write-Log "未获取到 token，跳过 API 拉取兜底，继续使用本地数据抓取"
+        }
     }
 
     # ---------- 第 2 步：抓取并更新数据 ----------
@@ -122,12 +213,30 @@ try {
     }
 
     if (-not $pushOk) {
-        Write-Log "警告: 推送连续 5 次失败（github.com 被阻断），本地提交已保留，下次运行会自动推送"
+        Write-Log "警告: git push 连续 5 次失败（github.com 被阻断），尝试 GitHub API 推送兜底"
+        # 【V1.1 新增】API 推送兜底：通过 api.github.com 直接提交 data.js / dlt_all.txt，
+        # 效果等同 git push（Vercel 会重新构建），但绕开被阻断的 github.com。
+        if ($env:GH_TOKEN) {
+            $apiPushOutput = node github_api_sync_V1.js push data.js dlt_all.txt 2>&1 | Out-String
+            Write-Log ("API 推送输出: " + $apiPushOutput.Trim())
+            # 注意：退出码 0 也可能是“远程内容已一致、无需推送”，必须同时匹配提交标记，
+            # 否则会把“没推送”误判为“已推送”。
+            if ($apiPushOutput -match 'API_PUSH_COMMIT_SHA=') {
+                $pushOk = $true
+                Write-Log "已通过 API 推送 data.js / dlt_all.txt，Vercel 将自动重新构建部署"
+            } else {
+                Write-Log "警告: API 推送未产生新提交（可能内容已一致或失败），本地提交已保留，下次运行会重试"
+            }
+        } else {
+            Write-Log "未获取到 token，跳过 API 推送兜底；本地提交已保留，下次运行会自动推送"
+        }
+    }
+
+    if (-not $pushOk) {
         Write-Log "========== 结束(待下次推送) =========="
         exit 0
     }
 
-    Write-Log "推送完成，Vercel 将自动重新构建部署"
     Write-Log "========== 结束(已更新) =========="
 }
 catch {

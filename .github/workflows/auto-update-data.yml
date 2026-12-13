@@ -1,9 +1,19 @@
 name: Auto Update Lottery Data
 
+# 【2026-12-13 修改说明】停用每 6 小时的定时抓取，只保留手动触发。
+# 原因：本工作流在 GitHub 海外 runner 上运行，而数据源 webapi.sporttery.cn /
+# caipiao.eastmoney.com 在国内，自 2026-11-04 起每次都在“Update lottery data”
+# 步骤失败（node 退出码 1），连续失败 39 天且静默无告警，导致线上数据冻结。
+# 该定时任务已无法完成抓取，继续保留只会每 6 小时产生一次失败记录（红叉/邮件噪音）。
+# 数据更新改为：本机 Windows 计划任务 DLT_AutoUpdate_Push（auto_update_push_V1.ps1）
+# 每天 21:45 在国内网络抓取并推送；github.com 被阻断时用 github_api_sync_V1.js
+# 走 api.github.com 兜底推送。
+# 如以后 GitHub runner 能访问国内接口（或改用可海外访问的数据源），可把下面
+# schedule 的注释去掉恢复定时运行。
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '15 */6 * * *'
+#  schedule:
+#    - cron: '15 */6 * * *'
 
 permissions:
   contents: write
