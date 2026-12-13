@@ -1,0 +1,5 @@
+# 本地自动更新日志目录（auto_update_push_V1.ps1 产生的运行日志，不纳入版本库）
+logs/
+
+# Python 缓存目录
+__pycache__/
