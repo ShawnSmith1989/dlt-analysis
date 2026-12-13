@@ -37,6 +37,11 @@
 # 失败与否统一通过 $LASTEXITCODE 判断。
 $ErrorActionPreference = 'Continue'
 
+# 统一控制台输出编码为 UTF-8，避免 node 输出的中文在日志里显示成乱码
+# （2026-12-13 首次定时运行后检查日志发现 node 的中文输出被按 ANSI 解码成了乱码）
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+
 # 工作目录：本脚本所在目录（即 GitHub 仓库 dlt-analysis 根目录）
 $repoDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $repoDir
@@ -60,18 +65,25 @@ try {
     # 说明：本机访问 GitHub 偶发 "Connection was reset"（2026-12-13 试跑时出现过），
     # 因此拉取与推送都加了 3 次重试，每次间隔 15 秒，避免网络瞬断导致整次任务失败。
     Write-Log "拉取远程最新提交 (git pull --ff-only)"
+    # 2026-12-13 20:50 实测：github.com 偶发被阻断，git 默认连接超时长达 300 秒，
+    # 一次失败就浪费 5 分钟。这里用 http.lowSpeedLimit/Time 让卡住的连接 30 秒内快速失败，
+    # 从而能在总时限内多试几次。
     $pullOk = $false
-    for ($i = 1; $i -le 3; $i++) {
-        $pullOutput = git pull --ff-only origin main 2>&1 | Out-String
+    for ($i = 1; $i -le 5; $i++) {
+        # 使用 --rebase --autostash：即使上次因断网留下了本地提交/未提交修改，
+        # 网络恢复后也能自动变基合并，不会报 non-fast-forward
+        $pullOutput = git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 pull --rebase --autostash origin main 2>&1 | Out-String
         $pullOutput = $pullOutput.Trim()
         Write-Log ("git pull 第 $i 次输出: " + $pullOutput)
         if ($LASTEXITCODE -eq 0) { $pullOk = $true; break }
-        if ($i -lt 3) { Start-Sleep -Seconds 15 }
+        if ($i -lt 5) { Start-Sleep -Seconds 20 }
     }
+    # 注意：拉取失败不再直接退出。本机访问 github.com 经常被间歇性阻断
+    # （2026-12-13 22:00 前后实测 5 个官方 IP 全部失败），但体彩数据源是国内接口、
+    # 本机可正常访问。因此拉取失败时仍然继续抓取数据并保存在本地，
+    # 下次网络恢复时再由 --rebase 合并推送，避免因网络问题丢失当天数据。
     if (-not $pullOk) {
-        Write-Log "git pull 连续 3 次失败，本次放弃（线上数据保持不变）"
-        Write-Log "========== 结束(拉取失败) =========="
-        exit 1
+        Write-Log "警告: git pull 多次失败（大概率是 github.com 被阻断），继续执行数据抓取"
     }
 
     # ---------- 第 2 步：抓取并更新数据 ----------
@@ -100,18 +112,19 @@ try {
     $commitMsg = "chore: auto update lottery data (local scheduled task)"
     git -c user.name="auto-updater" -c user.email="auto-updater@local" commit -m $commitMsg 2>&1 | Out-String | ForEach-Object { Write-Log ("git commit: " + $_.Trim()) }
 
-    # 推送同样带重试（网络瞬断场景）
+    # 推送同样带重试（网络瞬断/被阻断场景），快速失败参数同拉取
     $pushOk = $false
-    for ($i = 1; $i -le 3; $i++) {
-        $pushOutput = git push origin main 2>&1 | Out-String
+    for ($i = 1; $i -le 5; $i++) {
+        $pushOutput = git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 push origin main 2>&1 | Out-String
         Write-Log ("git push 第 $i 次输出: " + $pushOutput.Trim())
         if ($LASTEXITCODE -eq 0) { $pushOk = $true; break }
-        if ($i -lt 3) { Start-Sleep -Seconds 15 }
+        if ($i -lt 5) { Start-Sleep -Seconds 20 }
     }
 
     if (-not $pushOk) {
-        Write-Log "推送连续 3 次失败，需人工检查凭据或网络（本地提交已保留）"
-        exit 1
+        Write-Log "警告: 推送连续 5 次失败（github.com 被阻断），本地提交已保留，下次运行会自动推送"
+        Write-Log "========== 结束(待下次推送) =========="
+        exit 0
     }
 
     Write-Log "推送完成，Vercel 将自动重新构建部署"
